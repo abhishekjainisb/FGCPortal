@@ -133,7 +133,7 @@ recommended path above.)*
    git log --oneline
    ```
 
-   You should see one or two commit lines. If instead you get an error
+   You should see one or more commit lines. If instead you get an error
    like "not a git repository," something went wrong in transit — re-download
    the zip.
 4. Point it at the GitHub repository you just created and push:
