@@ -9,7 +9,7 @@ set up for (`vercel.json` has the cron config; the schema targets
 
 ## 0. Before you start — what changed to make this deployable
 
-Two things were fixed as part of preparing this for a real deployment,
+Four things were fixed as part of preparing this for a real deployment,
 worth knowing about before you go further:
 
 1. **The dev-login bypass had no server-side gate.** `SHOW_DEV_LOGIN` only
@@ -46,18 +46,115 @@ worth knowing about before you go further:
 
 ## 1. Push the code to GitHub
 
-The code in this delivery is already a git repository with everything
-committed except secrets (`.env` is gitignored; `.env.example` is the
-committed template). From the project root:
+If you've never used git or GitHub before, this section is for you — every
+step, in order, with nothing assumed. If you've done this before, skip to
+1.5.
+
+### 1.1 Install what you need on your own computer
+
+Open a terminal (Mac: **Terminal** app; Windows: **PowerShell** or **Git
+Bash**, installed alongside Git below) and check what you already have:
 
 ```bash
-# Create a new empty repository on GitHub first (github.com/new — do NOT
-# initialize it with a README/license, since this repo already has one),
-# then:
-git remote add origin https://github.com/<your-org>/<repo-name>.git
-git branch -M main
-git push -u origin main
+node --version
+git --version
 ```
+
+- If `node --version` fails or shows below `20.9.0`: install from
+  [nodejs.org](https://nodejs.org) — download the **LTS** version, run the
+  installer, accept the defaults.
+- If `git --version` fails: install from
+  [git-scm.com/downloads](https://git-scm.com/downloads) — same, accept
+  the defaults. On Windows this also installs **Git Bash**, a terminal
+  that behaves like a Mac/Linux one — use it for every command in this
+  guide if you're on Windows, rather than Command Prompt.
+
+### 1.2 Create a GitHub account
+
+Go to [github.com/signup](https://github.com/signup), enter an email,
+password, and username, verify the email. Free tier is all you need —
+this project is small.
+
+### 1.3 Set up authentication (one-time)
+
+GitHub stopped accepting plain passwords for pushing code back in 2021 —
+you need one of these instead. **GitHub CLI is the easiest for a first
+timer** because it logs you in through your browser, no copying tokens
+around:
+
+1. Install GitHub CLI: [cli.github.com](https://cli.github.com) → download
+   for your OS → run the installer.
+2. In your terminal: `gh auth login`
+3. Answer the prompts: `GitHub.com` → `HTTPS` → `Y` (authenticate Git with
+   your GitHub credentials) → `Login with a web browser`. It gives you a
+   one-time code and opens your browser — paste the code, click Authorize.
+4. Back in the terminal you should see "Logged in as `<your-username>`".
+
+*(Alternative if you'd rather not install another tool: GitHub → your
+profile photo → Settings → Developer settings → Personal access tokens →
+Fine-grained tokens → Generate new token, give it access to the one repo
+you're about to create, and when `git push` later asks for a password,
+paste the token instead. GitHub CLI is less fiddly, so it's the
+recommended path above.)*
+
+### 1.4 Create a new, empty repository on GitHub
+
+1. Go to [github.com/new](https://github.com/new).
+2. **Repository name**: anything, e.g. `isb-portal`.
+3. **Visibility**: pick **Private** — this handles real student/financial
+   data, no reason for it to be public.
+4. Leave every checkbox under "Initialize this repository" **unchecked** —
+   no README, no `.gitignore`, no license. The project already has all of
+   those; checking any of these boxes creates files that conflict with
+   what you're about to push.
+5. Click **Create repository**. You'll land on a page with setup
+   instructions and a URL like
+   `https://github.com/<your-username>/isb-portal.git` — copy that URL,
+   you need it in a moment.
+
+### 1.5 Get the project onto your computer and push it
+
+1. Download the `isb-portal-deploy-ready.zip` file from this conversation
+   (if you haven't already) and unzip it somewhere you'll remember —
+   Desktop or Documents is fine.
+2. In your terminal:
+
+   ```bash
+   cd path/to/wherever/you/unzipped/it/isb-portal
+   ```
+
+   (Drag the unzipped `isb-portal` folder into the terminal window after
+   typing `cd ` with a trailing space — most terminals will fill in the
+   correct path for you.)
+3. The project already has git initialized with everything committed —
+   confirm that:
+
+   ```bash
+   git log --oneline
+   ```
+
+   You should see one or two commit lines. If instead you get an error
+   like "not a git repository," something went wrong in transit — re-download
+   the zip.
+4. Point it at the GitHub repository you just created and push:
+
+   ```bash
+   git remote add origin https://github.com/<your-username>/isb-portal.git
+   git branch -M main
+   git push -u origin main
+   ```
+
+   (Use the actual URL from step 1.4, not the placeholder above.) If
+   you set up GitHub CLI in 1.3, this should just work with no further
+   prompts. If it does ask you to log in again, follow the same
+   browser-based flow.
+5. Refresh the GitHub repository page in your browser — you should see
+   every file (README.md, DEPLOYMENT.md, src/, prisma/, etc.). That
+   confirms the push worked.
+
+From here on, every future change you make — including running the
+production seed script in step 7 below — happens from this same folder on
+your computer, using this same terminal.
 
 ---
 
