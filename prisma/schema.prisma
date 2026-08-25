@@ -1,0 +1,581 @@
+// ISB Student Body Events & Budget Management Portal
+// Schema v2 — rewritten after review feedback. Key structural changes from v1:
+//
+//  1. `StudentBody` -> `Organisation`, gaining an ADMIN_BODY type. ASA and CAPD
+//     are now real rows, per campus, not just role names. This is what makes
+//     "anyone from that org can approve" (feedback #6) expressible at all.
+//  2. Approver ROLES are gone entirely. Approval authority is now derived from
+//     MEMBERSHIP in the approving organisation. There is no FGC_APPROVER role to
+//     assign — if you're in FGC Hyderabad, you can approve at the FGC tier for
+//     Hyderabad. Full stop.
+//  3. `Organisation.approvalTierKey` (FGC/ASA/CAPD, null for normal clubs) is how
+//     a chain step resolves to a concrete org on the request's campus.
+//  4. Everything is campus-scoped, including the master budget pool and every
+//     approver (feedback #3). Hyderabad FGC has no authority over Mohali and
+//     cannot see Mohali's numbers. There is no cross-campus pool.
+//  5. `Campus.masterBudget` added — the total student-body budget FGC holds for
+//     that campus, out of which club allotments are drawn (feedback #4).
+//  6. Reimbursement gained structured Indian payment fields (feedback #7):
+//     UPI id, or account holder name / account number / IFSC / bank / branch.
+//
+// OPEN / FLAGGED (not silently decided):
+//  - "Anyone from that org can approve" is implemented literally: ANY active
+//    member, including a Volunteer, can approve at that org's tier. That means a
+//    first-year volunteer in FGC can clear a 5 lakh event. See MIN_APPROVAL_POSITION
+//    in src/lib/permissions.ts to floor it at LC+ with a one-line change.
+//  - Residual reservations: when an event's claims total less than its approved
+//    estimate, the difference stays encumbered until FGC explicitly closes the
+//    event (Event.status = CLOSED releases it). Without this, budget leaks
+//    permanently. Feedback #7 didn't cover this case.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+
+enum OrgType {
+  GSB_COUNCIL
+  PROFESSIONAL_CLUB
+  SOCIAL_CLUB
+  ADMIN_BODY // ASA, CAPD — not student bodies, but organisations with members
+}
+
+// Position held within an organisation. Ordering matters for the (currently
+// disabled) minimum-position gate on approvals.
+enum Position {
+  VOLUNTEER
+  MEMBER
+  LC
+  VP
+  PRESIDENT
+  DIRECTOR
+}
+
+enum LedgerEntryType {
+  ALLOTTED // FGC assigns budget from the campus master pool to an org
+  APPROVED // soft reservation created when an event is approved
+  USED // actual money paid out, created when a reimbursement is closed
+}
+
+enum RequestType {
+  EVENT
+  REIMBURSEMENT
+}
+
+enum ApprovalStepStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  RETURNED
+}
+
+enum EventStatus {
+  // Multi-club only (spec 5.5 step 2): sits here until every co-owner has
+  // accepted its committed share. Never entered for a single-club event —
+  // those go straight to PENDING_APPROVAL, exactly as in Phase 1.
+  PENDING_COOWNER_ACCEPTANCE
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  RETURNED_FOR_REVISION
+  CLOSED // FGC closed it; any residual reservation released back to the org
+}
+
+// Phase 2. Was a free-text `String @default("PENDING")` in the Phase 1
+// schema; promoted to an enum for the same reason every other status field
+// in this codebase is one (see schema header) — a typo'd string couldn't
+// silently wedge a co-owner in limbo.
+enum CoOwnerAcceptanceStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+// Phase 2 — Google Drive integration (spec 5.3).
+enum AttachmentCategory {
+  ATTENDANCE_SHEET
+  EVENT_PHOTO
+  EVENT_RECORDING
+  RECEIPT // reimbursement proof-of-spend, uploaded the same way
+  OTHER
+}
+
+// Whether a file actually made it to Drive, or landed in the local dev-mode
+// fallback because no Google service-account credentials are configured in
+// this environment (see src/lib/driveClient.ts — same "flagged stand-in"
+// pattern as session.ts/mailer.ts). Both are readable through the same
+// authenticated proxy route either way.
+enum AttachmentStorage {
+  DRIVE
+  LOCAL_DEV
+}
+
+enum CampusScope {
+  HYDERABAD
+  MOHALI
+  BOTH
+}
+
+enum EventMode {
+  IN_PERSON
+  ONLINE
+}
+
+enum SpeakerClass {
+  INTERNAL_P2P
+  INTERNAL_FACULTY
+  EXTERNAL_INDUSTRY
+  EXTERNAL_ALUMNI
+}
+
+// Mirrors the itemised budget lines so budget-vs-actual compares like with like.
+enum ExpenseCategory {
+  AIRFARE
+  ACCOMMODATION
+  GIFTS_MEMENTOS
+  FNB_CATERING
+  AV_EQUIPMENT
+  TRAVEL_LOCAL
+  MISCELLANEOUS
+}
+
+enum PayeeType {
+  INDIVIDUAL // reimburse a person who spent their own money
+  VENDOR // pay a vendor directly
+}
+
+enum PaymentMethod {
+  UPI
+  BANK_TRANSFER
+}
+
+enum ReimbursementStatus {
+  PENDING_APPROVAL
+  APPROVED_AWAITING_PAYMENT
+  REJECTED
+  RETURNED_FOR_REVISION
+  CLOSED
+}
+
+enum ExportTrigger {
+  SCHEDULED
+  MANUAL
+}
+
+// ---------- Core entities ----------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  active       Boolean  @default(true)
+  // Super Admin is a property of the person, not an org membership — it's the
+  // only authority that isn't derived from being in an organisation.
+  isSuperAdmin Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  memberships           OrgMembership[]
+  createdEvents         Event[]                @relation("EventCreatedBy")
+  createdReimbursements ReimbursementRequest[] @relation("ReimbursementCreatedBy")
+  closedReimbursements  ReimbursementRequest[] @relation("ReimbursementClosedBy")
+  approvalStepActions   ApprovalStep[]         @relation("ApprovalStepActor")
+  ledgerEntries         BudgetLedgerEntry[]    @relation("LedgerActor")
+  auditLogEntries       AuditLogEntry[]
+  exportSnapshots       ExportSnapshot[]
+  coOwnerResponses      EventCoOwner[]         @relation("CoOwnerRespondedBy")
+  uploadedAttachments   Attachment[]           @relation("AttachmentUploadedBy")
+}
+
+model Campus {
+  id           String @id @default(cuid())
+  name         String @unique // "Hyderabad" | "Mohali"
+  // Total student-body budget ISB hands to this campus's FGC, out of which all
+  // club allotments are drawn. Entirely separate per campus — there is no
+  // shared pool (feedback #3). Editable by that campus's FGC.
+  masterBudget Float  @default(0)
+
+  organisations Organisation[]
+  events        Event[]
+}
+
+model Organisation {
+  id       String  @id @default(cuid())
+  name     String
+  type     OrgType
+  campusId String
+  campus   Campus  @relation(fields: [campusId], references: [id])
+
+  // Non-null marks this org as an approval body for its campus.
+  // "FGC" | "ASA" | "CAPD". A chain step naming tier "ASA" resolves to the org
+  // on the request's campus whose approvalTierKey is "ASA".
+  approvalTierKey String?
+
+  memberships           OrgMembership[]
+  ledgerEntries         BudgetLedgerEntry[]
+  eventsAsLead          Event[]                @relation("EventLeadOrg")
+  coOwnerships          EventCoOwner[]
+  reimbursementRequests ReimbursementRequest[]
+  approvalStepsToAct    ApprovalStep[]         @relation("ApprovalStepApproverOrg")
+
+  @@unique([name, campusId])
+  @@index([campusId, approvalTierKey])
+}
+
+// Replaces v1's UserRoleAssignment. Membership in an org IS the authority —
+// to submit (if position is senior enough) and to approve (if the org is an
+// approval body).
+model OrgMembership {
+  id       String       @id @default(cuid())
+  userId   String
+  user     User         @relation(fields: [userId], references: [id])
+  orgId    String
+  org      Organisation @relation(fields: [orgId], references: [id])
+  position Position
+
+  startDate DateTime  @default(now())
+  // Null = currently active. Setting this is how an outgoing officer is
+  // deactivated at annual turnover without destroying the historical record.
+  endDate   DateTime?
+
+  @@index([userId])
+  @@index([orgId])
+}
+
+// Config table that keeps approval depth editable data, not code.
+model ApprovalChainConfig {
+  id           String      @id @default(cuid())
+  requestType  RequestType
+  thresholdMin Float       @default(0)
+  thresholdMax Float? // null = no upper bound
+  active       Boolean     @default(true)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  steps ApprovalChainStep[]
+}
+
+model ApprovalChainStep {
+  id              String              @id @default(cuid())
+  chainConfigId   String
+  chainConfig     ApprovalChainConfig @relation(fields: [chainConfigId], references: [id], onDelete: Cascade)
+  stepOrder       Int
+  // "FGC" | "ASA" | "CAPD" — resolved against Organisation.approvalTierKey on
+  // the request's own campus at submission time.
+  approverTierKey String
+
+  @@unique([chainConfigId, stepOrder])
+}
+
+// Append-only. Amounts may be negative to represent releases/reversals.
+model BudgetLedgerEntry {
+  id      String          @id @default(cuid())
+  orgId   String
+  org     Organisation    @relation(fields: [orgId], references: [id])
+  type    LedgerEntryType
+  amount  Float
+  eventId String?
+  event   Event?          @relation(fields: [eventId], references: [id])
+
+  reimbursementId String?
+  reimbursement   ReimbursementRequest? @relation(fields: [reimbursementId], references: [id])
+
+  note      String?
+  actorId   String
+  actor     User     @relation("LedgerActor", fields: [actorId], references: [id])
+  timestamp DateTime @default(now())
+
+  @@index([orgId])
+  @@index([eventId])
+}
+
+model Event {
+  id String @id @default(cuid())
+
+  // ---- Session details (artifact: "Session details" card) ----
+  sessionTitle     String
+  agenda           String // "Agenda / session description"
+  // The artifact offers Hyderabad / Mohali / Both as an EVENT property, while
+  // budget stays strictly single-campus (feedback #3). So this is the session's
+  // AUDIENCE, not its funding: money always comes from leadOrg's own campus
+  // pool. A "Both" session run by Hyderabad Finance Club is still funded 100%
+  // by Hyderabad. If cross-campus cost-sharing is actually needed, that's the
+  // multi-club split (Phase 2) and needs a rule.
+  campusScope      CampusScope @default(HYDERABAD)
+  mode             EventMode   @default(IN_PERSON)
+  sessionAt        DateTime?
+  expectedStudents Int?
+  registrationLink String?
+  draftInviteEmail String?
+
+  // ---- Speaker details ----
+  speakerName         String?
+  speakerDesignation  String?
+  speakerClass        SpeakerClass @default(INTERNAL_P2P)
+  speakerRequirements String?
+
+  // ---- Budget estimates (itemised, artifact "Budget estimates" card) ----
+  budgetAirfare         Float   @default(0)
+  budgetAccommodation   Float   @default(0)
+  budgetGifts           Float   @default(0)
+  budgetFnb             Float   @default(0)
+  budgetAv              Float   @default(0)
+  budgetAdditional      Float   @default(0)
+  budgetAdditionalNote  String?
+  // Sum of the six lines above, computed server-side on write. Kept as a stored
+  // column because the approval threshold keys off it and it must never drift
+  // from what the approver actually saw.
+  estimatedTotalExpense Float
+
+  leadOrgId   String
+  leadOrg     Organisation @relation("EventLeadOrg", fields: [leadOrgId], references: [id])
+  isMultiClub Boolean      @default(false)
+  status      EventStatus  @default(PENDING_APPROVAL)
+  createdById String
+  createdBy   User         @relation("EventCreatedBy", fields: [createdById], references: [id])
+  campusId    String
+  campus      Campus       @relation(fields: [campusId], references: [id])
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  closedAt    DateTime?
+
+  coOwners              EventCoOwner[]
+  approvalSteps         ApprovalStep[]
+  ledgerEntries         BudgetLedgerEntry[]
+  reimbursementRequests ReimbursementRequest[]
+  report                EventReport?
+  attachments           Attachment[]
+
+  @@index([leadOrgId])
+  @@index([campusId])
+}
+
+model EventCoOwner {
+  id               String                  @id @default(cuid())
+  eventId          String
+  event            Event                   @relation(fields: [eventId], references: [id])
+  orgId            String
+  org              Organisation            @relation(fields: [orgId], references: [id])
+  // Committed % of the event's TOTAL estimated expense this org will cover.
+  // The lead org's own share is never stored here — it's the remainder
+  // (100 − Σ co-owner shares), computed in src/lib/eventParticipants.ts.
+  sharePercentage  Float
+  acceptanceStatus CoOwnerAcceptanceStatus @default(PENDING)
+  respondedAt      DateTime?
+  respondedById    String?
+  respondedBy      User?                   @relation("CoOwnerRespondedBy", fields: [respondedById], references: [id])
+
+  @@unique([eventId, orgId])
+}
+
+model ApprovalStep {
+  id              String                @id @default(cuid())
+  eventId         String?
+  event           Event?                @relation(fields: [eventId], references: [id])
+  reimbursementId String?
+  reimbursement   ReimbursementRequest? @relation(fields: [reimbursementId], references: [id])
+
+  stepOrder     Int
+  // The concrete org that must act. Any active member of it may do so.
+  approverOrgId String
+  approverOrg   Organisation @relation("ApprovalStepApproverOrg", fields: [approverOrgId], references: [id])
+
+  status    ApprovalStepStatus @default(PENDING)
+  actorId   String?
+  actor     User?              @relation("ApprovalStepActor", fields: [actorId], references: [id])
+  comment   String?
+  actedAt   DateTime?
+  createdAt DateTime           @default(now())
+
+  @@index([eventId])
+  @@index([reimbursementId])
+  @@index([approverOrgId, status])
+}
+
+model EventReport {
+  id                  String   @id @default(cuid())
+  eventId             String   @unique
+  event               Event    @relation(fields: [eventId], references: [id])
+  // Manual-paste fallbacks — still supported for whoever prefers pasting an
+  // existing link over uploading (or for when Drive isn't configured at all
+  // and even the local dev-mode fallback feels like overkill for a quick
+  // link). The Attachment rows below are the actual "requires Google Drive
+  // API integration" deliverable (spec 5.3); these three stay optional.
+  attendanceSheetLink String?
+  photosLink          String?
+  memoObjective       String?
+  memoDiscussion      String?
+  memoOutcome         String?
+  recordingLink       String?
+  // Drive folder this event's uploads live in. Created lazily on first
+  // upload (src/lib/driveClient.ts) — null until then. `driveFolderId` is
+  // what the API calls need; `driveFolderUrl` is what a human clicks.
+  driveFolderId       String?
+  driveFolderUrl      String?
+  updatedAt           DateTime @updatedAt
+}
+
+/**
+ * Phase 2 — Google Drive integration (spec 5.3, and extended to
+ * reimbursement receipts per the note already left in
+ * NewReimbursementForm.tsx: "Direct upload lands with the Drive integration
+ * in Phase 2"). One row per uploaded file, attached directly to whichever
+ * of Event/ReimbursementRequest it belongs to — not nested under
+ * EventReport — so a receipt upload doesn't need an EventReport row to
+ * exist first.
+ * Deliberately NOT relying on Drive's own sharing UI for access control
+ * (spec 9.11 — sensitive club data like Spectrum Club attendance sheets
+ * need real scoping, and Drive link-sharing is all-or-nothing without a
+ * confirmed Workspace domain, which is the same open question as SSO in
+ * session.ts). Every file is fetched through
+ * /api/events/[id]/attachments/[attachmentId], which re-checks the viewer's
+ * authority (participant org member, campus FGC/ASA/CAPD, or Super Admin)
+ * on every request — the Drive file itself is never shared "anyone with
+ * the link".
+ */
+model Attachment {
+  id       String             @id @default(cuid())
+  category AttachmentCategory
+
+  fileName  String
+  mimeType  String
+  sizeBytes Int
+
+  storage      AttachmentStorage
+  driveFileId  String? // set when storage = DRIVE
+  driveViewUrl String? // set when storage = DRIVE (informational only — access still goes through our proxy)
+  localPath    String? // set when storage = LOCAL_DEV; relative path under the local dev-mode upload dir
+
+  eventId String?
+  event   Event?  @relation(fields: [eventId], references: [id])
+
+  reimbursementId String?
+  reimbursement   ReimbursementRequest? @relation(fields: [reimbursementId], references: [id])
+
+  uploadedById String
+  uploadedBy   User     @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id])
+  uploadedAt   DateTime @default(now())
+
+  @@index([eventId])
+  @@index([reimbursementId])
+}
+
+model ReimbursementRequest {
+  id      String       @id @default(cuid())
+  eventId String
+  event   Event        @relation(fields: [eventId], references: [id])
+  orgId   String
+  org     Organisation @relation(fields: [orgId], references: [id])
+
+  payeeType     PayeeType
+  paymentMethod PaymentMethod
+
+  // Common
+  payeeName String
+
+  // PaymentMethod.UPI
+  upiId String?
+
+  // PaymentMethod.BANK_TRANSFER
+  accountNumber String?
+  ifscCode      String?
+  bankName      String?
+  branchName    String?
+
+  expenseCategory ExpenseCategory
+  // "Description / justification" in the artifact — required there, so required here.
+  justification   String
+  amount          Float
+  receiptLink     String
+  status          ReimbursementStatus @default(PENDING_APPROVAL)
+
+  createdById String
+  createdBy   User      @relation("ReimbursementCreatedBy", fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  closedAt    DateTime?
+  closedById  String?
+  closedBy    User?     @relation("ReimbursementClosedBy", fields: [closedById], references: [id])
+
+  approvalSteps ApprovalStep[]
+  ledgerEntries BudgetLedgerEntry[]
+  attachments   Attachment[]
+
+  @@index([eventId])
+  @@index([orgId])
+}
+
+/**
+ * Configurable, non-blocking "this has been sitting a while" reminder
+ * threshold — added on request (spec's own 9.9 gap: "No SLA or escalation
+ * on stuck approvals"). One row per RequestType. SOFT ONLY: exceeding this
+ * never blocks a decision, never auto-escalates, never emails anyone — it
+ * just changes a badge from neutral to "flagged" on the list and detail
+ * pages, so a long-pending request is visible instead of silently sitting.
+ * Editable by Super Admin at /admin/approval-config, same place chain
+ * thresholds live, since it's the same "config not code" principle.
+ */
+model SlaSetting {
+  id           String      @id @default(cuid())
+  requestType  RequestType @unique
+  reminderDays Int // days at the CURRENT pending step before it's flagged
+  updatedAt    DateTime    @updatedAt
+}
+
+model AuditLogEntry {
+  id          String   @id @default(cuid())
+  actorId     String?
+  actor       User?    @relation(fields: [actorId], references: [id])
+  action      String
+  entityType  String
+  entityId    String
+  beforeState String? // JSON string — kept portable across SQLite/Postgres
+  afterState  String?
+  timestamp   DateTime @default(now())
+
+  @@index([entityType, entityId])
+}
+
+model ExportSnapshot {
+  id              String        @id @default(cuid())
+  triggeredBy     ExportTrigger
+  triggeredById   String?
+  triggeredByUser User?         @relation(fields: [triggeredById], references: [id])
+  fileLink        String
+  timestamp       DateTime      @default(now())
+}
+
+// ---------- User creation & OTP login (added post-Phase-1) ----------
+//
+// Two things bolted on before Phase 2, per explicit request:
+//  1. User provisioning UI: Super Admin or any campus's FGC can register a new
+//     ISB email into the system, assign it to a student body/admin body at a
+//     position, or deactivate an existing user. This is the "who is even
+//     allowed to log in" gate that sits in front of everything else — a User
+//     row with no OrgMembership can exist (e.g. freshly bulk-imported, not yet
+//     placed), but only `active` Users can request an OTP at all.
+//  2. OTP-over-email login, replacing the dev user-picker as the real sign-in
+//     path. It does NOT require Google Workspace SSO (Section 7/10's original
+//     recommendation) — this is a deliberate simplification the requester
+//     chose over OAuth. See src/lib/mailer.ts for the send-side stand-in.
+//
+// LoginOtp is keyed by email (not userId) on purpose: at request-time we look
+// up the User by email fresh, so a code issued right before someone is
+// deactivated is worthless at verify-time — no stale authority window.
+model LoginOtp {
+  id         String    @id @default(cuid())
+  email      String
+  codeHash   String
+  expiresAt  DateTime
+  consumedAt DateTime?
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now())
+
+  @@index([email])
+}

@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens, matched to the reference screens: navy chrome, near-white page,
+ * white cards with hairline borders, blue pill toggles, and semantic banners in
+ * blue / cream / rose.
+ *
+ * The earlier build failed readability — body copy sat at ~3:1 contrast and
+ * everything was 12–14px. Fixed here: text ramp bottoms out at a legible grey,
+ * 15px body floor, and status colours are saturated enough to read against
+ * their own tints.
+ */
+@theme {
+  --color-navy-900: #1e3157;
+  --color-navy-800: #2a4374;
+  --color-navy-700: #34528a;
+
+  --color-ink-900: #1a1d24;
+  --color-ink-700: #3f4453;
+  --color-ink-500: #5c6373;
+  --color-ink-400: #7c8496;
+
+  --color-paper: #f3f4f6;
+  --color-surface: #ffffff;
+  --color-line: #e1e3e8;
+  --color-line-soft: #eceef2;
+
+  --color-accent-50: #eaf2fc;
+  --color-accent-200: #cfe0f5;
+  --color-accent-500: #4a7fc1;
+  --color-accent-700: #2a5599;
+
+  --color-good-50: #edf6ec;
+  --color-good-200: #cfe6cb;
+  --color-good-700: #3d7a33;
+  --color-warn-50: #f9f2df;
+  --color-warn-200: #e8d9a8;
+  --color-warn-700: #7a5c1e;
+  --color-bad-50: #fbeded;
+  --color-bad-200: #f0d5d5;
+  --color-bad-700: #a03535;
+
+  --color-chart-1: #5b8dd0;
+  --color-chart-2: #4a7fc1;
+  --color-chart-3: #a86a2a;
+  --color-chart-4: #c08b45;
+  --color-chart-5: #6ba644;
+  --color-chart-6: #4f9d7a;
+}
+
+html { color-scheme: light; }
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink-900);
+  font-size: 15px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Ledger figures must align on the decimal to be scannable down a column. */
+.tabular { font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+
+:focus-visible {
+  outline: 2px solid var(--color-accent-500);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
