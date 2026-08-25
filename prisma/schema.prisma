@@ -34,8 +34,20 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // Neon-specific, but required regardless of provider — Prisma errors at
+  // validation time if this env var doesn't exist at all, it does NOT
+  // silently fall back to DATABASE_URL. For local Postgres or any provider
+  // without a pooled/direct distinction, just set DIRECT_URL to the same
+  // value as DATABASE_URL (see .env.example). For Neon: DATABASE_URL should
+  // be the POOLED connection string (used by the running app — serverless
+  // functions open a fresh connection per invocation and would exhaust
+  // Postgres's direct connection limit under real concurrent load) and
+  // DIRECT_URL the unpooled one (used only by `prisma migrate deploy`,
+  // since PgBouncer's transaction-pooling mode doesn't support the
+  // session-level operations migrations sometimes need). See DEPLOYMENT.md.
+  directUrl = env("DIRECT_URL")
 }
 
 // ---------- Enums ----------

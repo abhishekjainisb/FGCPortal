@@ -280,7 +280,9 @@ there; it's called out here so it's not mistaken for an oversight.
   database, it failed outright rather than corrupting anything. Fixed by
   adding the missing `attachment.deleteMany()` in the right order; see
   `DEPLOYMENT.md`'s "before you start" section for the full story and the
-  other two things fixed specifically to make this deployable.
+  other things fixed specifically to make this deployable — including
+  wiring up Prisma's `directUrl` for Neon's pooled-vs-direct connection
+  split, which the schema didn't originally distinguish at all.
 
 ### Google Drive integration (spec 5.3)
 

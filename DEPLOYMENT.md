@@ -35,6 +35,12 @@ worth knowing about before you go further:
    you're only ever running `prisma/seed-production.ts` (recommended for
    real deployments — see step 7), this specific bug never applied to you
    anyway, since that script never deletes anything.
+4. **The schema now expects two connection strings, not one** —
+   `DATABASE_URL` (pooled) and `DIRECT_URL` (unpooled), matching Neon's
+   own recommended setup for serverless deployments. See step 2 and the
+   environment variable table below. Skipping `DIRECT_URL` isn't a "works
+   but suboptimal" shortcut — Prisma refuses to start at all without it,
+   since the schema declares it as required.
 
 ---
 
@@ -64,14 +70,26 @@ Vercel has a first-party Neon integration.
 1. Go to [neon.tech](https://neon.tech) → sign up / sign in → **New Project**.
 2. Name it (e.g. `isb-portal`), pick a region close to your users, Postgres
    version 16+ is fine.
-3. Once created, copy the **connection string** it gives you — it looks
-   like `postgresql://<user>:<password>@<host>/<db>?sslmode=require`.
-   Keep this tab open; you'll paste it into Vercel in the next step.
+3. Once created, Neon's connection details panel shows **two** connection
+   strings — copy **both**, you'll need both in the next step:
+   - **Pooled connection** (hostname contains `-pooler`) — this is
+     `DATABASE_URL`, what the running app uses.
+   - **Direct connection** (no `-pooler`) — this is `DIRECT_URL`, used only
+     for running migrations.
+
+   This distinction matters: Vercel serverless functions open a fresh
+   database connection on every invocation, which can exhaust Postgres's
+   direct connection limit under real concurrent load (e.g. everyone
+   checking approval status at the start of a semester) — the pooled
+   connection (via Neon's built-in PgBouncer) is what keeps that safe.
+   Migrations go through the direct connection instead, since PgBouncer's
+   transaction-pooling mode doesn't support everything `prisma migrate`
+   sometimes needs. The schema (`prisma/schema.prisma`) already has both
+   `url` and `directUrl` wired up — you just need to set both env vars.
 
 *(Vercel Postgres — also Neon under the hood, provisioned directly from
-the Vercel dashboard — works identically if you'd rather not use a
-separate Neon account. Either way you end up with the same kind of
-connection string.)*
+the Vercel dashboard — works identically and gives you the same two
+connection strings.)*
 
 ---
 
@@ -96,7 +114,8 @@ if you want preview deployments to work against the same or a separate DB).
 
 | Variable | Required? | Value |
 |---|---|---|
-| `DATABASE_URL` | **Required** | The Neon connection string from step 2. |
+| `DATABASE_URL` | **Required** | The **pooled** Neon connection string (hostname contains `-pooler`) from step 2. |
+| `DIRECT_URL` | **Required** | The **direct** Neon connection string (no `-pooler`) from step 2. Prisma errors at startup if this isn't set at all — it does not silently fall back to `DATABASE_URL`. |
 | `RESEND_API_KEY` | **Required** for real OTP email | Your Resend API key (resend.com → API Keys). Without this, the app falls back to dev-mode: OTP codes get echoed back in the API response instead of emailed — fine for local testing, a real vulnerability in production. |
 | `MAIL_FROM` | Recommended | e.g. `ISB Club Budgets <noreply@yourdomain.com>` — needs a sender domain verified in Resend. |
 | `OTP_DEBUG_ECHO` | Recommended | Set to `false` explicitly, as a second safety net on top of setting `RESEND_API_KEY`. |
@@ -119,10 +138,11 @@ any file that gets committed to git.
 
 ## 5. First deploy
 
-With `DATABASE_URL` set, trigger a deploy (push to `main`, or click Deploy
-in the Vercel dashboard if you stopped at step 3). Watch the build logs —
-`prisma generate` runs first, then `next build`. This creates the app but
-**the database is still empty** — no tables exist yet.
+With `DATABASE_URL` and `DIRECT_URL` both set, trigger a deploy (push to
+`main`, or click Deploy in the Vercel dashboard if you stopped at step 3).
+Watch the build logs — `prisma generate` runs first, then `next build`.
+This creates the app but **the database is still empty** — no tables exist
+yet.
 
 ---
 
@@ -134,12 +154,17 @@ the app's runtime):
 ```bash
 cd isb-portal
 npm install
-DATABASE_URL="<paste the Neon connection string>" npx prisma migrate deploy
+DATABASE_URL="<paste the pooled Neon connection string>" \
+DIRECT_URL="<paste the DIRECT (non-pooled) Neon connection string>" \
+  npx prisma migrate deploy
 ```
 
 `migrate deploy` (not `migrate dev`) is the production-safe command — it
 applies the existing migration files without trying to generate new ones
-or prompt for anything.
+or prompt for anything. It uses `DIRECT_URL` under the hood (see
+`prisma/schema.prisma`), since Neon's pooled connection doesn't support
+everything migrations need — but Prisma still requires `DATABASE_URL` to
+be set too, so pass both.
 
 ---
 
@@ -158,7 +183,8 @@ with zero fake data and zero placeholder budgets:
 ```bash
 SUPER_ADMIN_EMAIL="you@isb.edu" \
 SUPER_ADMIN_NAME="Your Name" \
-DATABASE_URL="<paste the Neon connection string>" \
+DATABASE_URL="<paste the pooled Neon connection string>" \
+DIRECT_URL="<paste the direct Neon connection string>" \
 npx tsx prisma/seed-production.ts
 ```
 
